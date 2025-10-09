@@ -187,16 +187,18 @@ async function getCarsByFilter(pool, budget, type, brand) {
     let params = [];
     let paramCount = 0;
 
-    // Filter by brand
+    // Filter by brand (case-insensitive)
     if (brand && brand !== 'Any' && brand !== 'all') {
       paramCount++;
-      query += ` AND brand = $${paramCount}`;
+      query += ` AND LOWER(brand) = LOWER($${paramCount})`;
       params.push(brand);
     }
 
-    // Filter by type using type column
+    // Filter by type using type column (case-insensitive)
     if (type && type !== 'Any' && type !== 'all') {
-      paramCount++; query += ` AND type = $${paramCount}`; params.push(type);
+      paramCount++; 
+      query += ` AND LOWER(type) = LOWER($${paramCount})`; 
+      params.push(type);
     }
 
     // Filter by budget range

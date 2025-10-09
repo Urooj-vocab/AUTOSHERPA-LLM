@@ -2,7 +2,6 @@ require('dotenv').config();
 const express = require('express');
 const bodyParser = require('body-parser');
 const axios = require('axios');
-
 // Import database connection
 const pool = require('./db');
 const { routeMessage } = require('./utils/mainRouter');
@@ -80,11 +79,21 @@ app.post('/webhook', async (req, res) => {
     const msg = entry?.messages?.[0];
     const from = msg?.from;
 
-    // Support for text and button replies
-    const userMsg =
+    // Support for text and interactive replies. Prefer readable titles for UI buttons/lists,
+    // but use structured IDs for car selections (book_*).
+    let userMsg =
       msg?.text?.body ||
       msg?.interactive?.list_reply?.title ||
       msg?.interactive?.button_reply?.title;
+    const replyId = msg?.interactive?.list_reply?.id || msg?.interactive?.button_reply?.id;
+    if (replyId) {
+      // Keep the human-readable title for generic options (e.g., "Browse More Cars")
+      // and only switch to ID for explicit car selections (book_*).
+      if (typeof replyId === 'string' && replyId.startsWith('book_')) {
+        userMsg = replyId;
+      }
+      // Store the raw reply id on the session later if needed for debugging
+    }
 
     if (from && userMsg) {
   // Use slotStore instead of plain object
@@ -104,25 +113,40 @@ app.post('/webhook', async (req, res) => {
         return res.sendStatus(200);
       }
 
-      // --- Rule Engine (read-only classification) ---
-      try {
-        const cls = await classifyMessage(userMsg, sessions[from]);
+        // --- Rule Engine (read-only classification) ---
+        try {
+          // Skip classification if already in a guided flow to prevent switching flows
+          const step = sessions[from].step || '';
+          const isBrowseFlow = step.startsWith('browse') || step === 'show_more_cars' || step === 'car_selected_options';
+          const valuationFieldSteps = ['brand','model','year','fuel','kms','owner','condition','name','phone','location','other_brand_input','other_model_input','confirmation','final_options'];
+          const isValuationFlow = step.startsWith('valuation') || valuationFieldSteps.includes(step);
+          const isTestDriveFlow = step.startsWith('test_drive') || step.startsWith('td_');
+          const isContactFlow = step.startsWith('contact') || ['contact_menu', 'callback_time', 'callback_name', 'contact_callback_phone', 'callback_reason'].includes(step);
+          const isAboutFlow = step.startsWith('about') || ['about_menu', 'about_selection'].includes(step);
 
-        // allow LLM fallback if rule engine is low-confidence
-        let finalCls = cls;
-        // update slots from rule engine first
-        slotStore.updateSlots(from, cls.entities || {});
+          let finalCls = { intent: null, confidence: 0, entities: {} };
 
-        if (!cls.intent || (cls.confidence && cls.confidence < 0.6)) {
-          console.log('🤖 Low confidence. Considering Gemini fallback.');
-          const llmCls = await callGemini(userMsg);
-          if (llmCls && llmCls.intent) {
-            // write LLM-extracted slots and use its intent
-            slotStore.updateSlots(from, llmCls.entities || {});
-            finalCls = llmCls;
-            console.log('🔎 Gemini provided fallback classification:', finalCls);
+          if (isBrowseFlow || isValuationFlow || isTestDriveFlow || isContactFlow || isAboutFlow) {
+            console.log('🔒 Already in guided flow, skipping intent classification to prevent loops');
+            // Don't call classifyMessage at all when in a guided flow
+          } else {
+            const cls = await classifyMessage(userMsg, sessions[from]);
+            finalCls = cls;
+            // update slots from rule engine first
+            slotStore.updateSlots(from, cls.entities || {});
+
+            // allow LLM fallback if rule engine is low-confidence
+            if (!cls.intent || (cls.confidence && cls.confidence < 0.6)) {
+              console.log('🤖 Low confidence. Considering Gemini fallback.');
+              const llmCls = await callGemini(userMsg);
+              if (llmCls && llmCls.intent) {
+                // write LLM-extracted slots and use its intent
+                slotStore.updateSlots(from, llmCls.entities || {});
+                finalCls = llmCls;
+                console.log('🔎 Gemini provided fallback classification:', finalCls);
+              }
+            }
           }
-        }
 
         // keep last intent/confidence for debugging & future logic on the session object
         sessions[from].lastIntent = finalCls.intent;
@@ -136,50 +160,89 @@ app.post('/webhook', async (req, res) => {
         // Debug current slots
         console.log('🗂 Current slots for', from, ':', sessions[from].slots);
 
-        // --- Slot Requirement Handling ---
-        try {
-          const currentSlots = sessions[from].slots || {};
-          let intent = sessions[from].lastIntent;
+        const currentStep = sessions[from].step || '';
+        const valuationFieldSteps2 = ['brand','model','year','fuel','kms','owner','condition','name','phone','location','other_brand_input','other_model_input','confirmation','final_options'];
+        const skipSlotFilling = currentStep && (
+          currentStep.startsWith('browse') || 
+          currentStep === 'show_more_cars' || 
+          currentStep === 'car_selected_options' ||
+          currentStep.startsWith('test_drive') ||
+          currentStep.startsWith('td_') ||
+          currentStep === 'booking_complete' ||
+          currentStep.startsWith('valuation') ||
+          valuationFieldSteps2.includes(currentStep)
+        );
+        
+        if (!skipSlotFilling) {
+          try {
+            const currentSlots = sessions[from].slots || {};
+            let intent = sessions[from].lastIntent;
 
-          // Minimal fallback: infer intent from extracted entities if classifier was unsure
-          if (!intent) {
-            const e = currentSlots || {};
-            if (e.type || e.budgetMax || e.brand) {
-              intent = 'browse';
-              sessions[from].lastIntent = intent;
-              console.log('🧠 Inferred intent=browser from entities');
-            } else if (e.year || e.kms || e.fuel) {
-              intent = 'valuation';
-              sessions[from].lastIntent = intent;
-              console.log('🧠 Inferred intent=valuation from entities');
-            }
-          }
-          if (intent) {
-            const missing = getMissingSlots(intent, currentSlots);
-            if (missing.length > 0) {
-              const nextSlot = missing[0];
-              const prompt = getPromptFor(intent, nextSlot) || "Could you clarify?";
-
-              console.log(`🤔 Missing slot for ${intent}:`, nextSlot);
-
-              // Ask clarification and set awaiting step
-              await sendWhatsAppMessage(from, prompt);
-              sessions[from].step = `awaiting_${nextSlot}`;
-              return res.sendStatus(200);
-            }
-
-            // No missing slots -> request confirmation if not already awaiting
-            if (missing.length === 0 && !sessions[from].awaitingConfirmation) {
-              const confirmMsg = buildConfirmation(intent, currentSlots);
-              if (confirmMsg) {
-                await sendWhatsAppMessage(from, confirmMsg + " (Reply 'yes' to confirm or 'no' to change)");
-                sessions[from].awaitingConfirmation = true;
-                return res.sendStatus(200);
+            // Minimal fallback: infer intent from extracted entities if classifier was unsure
+            if (!intent) {
+              const e = currentSlots || {};
+              // Check for valuation-specific entities first (more specific)
+              if (e.year || e.kms || e.fuel || e.owner || e.condition) {
+                intent = 'valuation';
+                sessions[from].lastIntent = intent;
+                console.log('🧠 Inferred intent=valuation from entities');
+              } else if (e.type || e.budgetMax || e.brand) {
+                intent = 'browse';
+                sessions[from].lastIntent = intent;
+                console.log('🧠 Inferred intent=browse from entities');
               }
             }
+            if (intent) {
+              // For valuation intent, route directly to valuation handler instead of slot-filling
+              if (intent === 'valuation') {
+                console.log('🔍 Valuation intent detected, routing to valuation handler');
+                sessions[from].step = 'valuation_start';
+                sessions[from].lastIntent = 'valuation';
+                // Clear any existing session data
+                sessions[from].carIndex = 0;
+                sessions[from].filteredCars = [];
+                sessions[from].selectedCar = null;
+                sessions[from].budget = null;
+                sessions[from].type = null;
+                sessions[from].testDriveDate = null;
+                sessions[from].testDriveTime = null;
+                sessions[from].td_name = null;
+                sessions[from].td_phone = null;
+                sessions[from].td_license = null;
+                sessions[from].td_location_mode = null;
+                sessions[from].td_home_address = null;
+                sessions[from].td_drop_location = null;
+                // Continue to mainRouter below
+              } else {
+                const missing = getMissingSlots(intent, currentSlots);
+                if (missing.length > 0) {
+                  const nextSlot = missing[0];
+                  const prompt = getPromptFor(intent, nextSlot) || "Could you clarify?";
+
+                  console.log(`🤔 Missing slot for ${intent}:`, nextSlot);
+
+                  // Ask clarification and set awaiting step
+                  await sendWhatsAppMessage(from, prompt);
+                  sessions[from].step = `awaiting_${nextSlot}`;
+                  return res.sendStatus(200);
+                }
+
+                // No missing slots -> request confirmation if not already awaiting
+                if (missing.length === 0 && !sessions[from].awaitingConfirmation) {
+                  const confirmMsg = buildConfirmation(intent, currentSlots);
+                  if (confirmMsg) {
+                    await sendWhatsAppMessage(from, confirmMsg + " (Reply 'yes' to confirm or 'no' to change)");
+                    sessions[from].awaitingConfirmation = true;
+                    return res.sendStatus(200);
+                  }
+                }
+              }
+            }
+          } catch (e) {
+            console.error('Slot requirement handling error:', e.message);
           }
-        } catch (e) {
-          console.error('Slot requirement handling error:', e.message);
+        } else {
+          console.log('🔒 Skipping slot-filling logic (already in browse flow)');
         }
 
         // Handle confirmation replies
@@ -189,12 +252,21 @@ app.post('/webhook', async (req, res) => {
               if (lower === 'yes' || lower.includes('correct')) {
               sessions[from].awaitingConfirmation = false;
               console.log('✅ Slots confirmed. Proceeding to flow.');
+              
+              // Set the appropriate step based on the intent
+              if (sessions[from].lastIntent === 'browse') {
+                sessions[from].step = 'browse_start';
+              } else if (sessions[from].lastIntent === 'valuation') {
+                sessions[from].step = 'valuation_start';
+              }
+              
               // proceed to routing below
               try {
                 // mainRouter.routeMessage(session, message, pool) returns an intentResult when flows produce it
                 const intentResult = await routeMessage(sessions[from], userMsg, pool);
-                const whatsappApiUrl = `https://graph.facebook.com/v17.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`;
-                await responseGenerator.sendResponse(intentResult, from, whatsappApiUrl, process.env.WHATSAPP_API_TOKEN);
+                if (intentResult && intentResult.message) {
+                  await sendWhatsAppMessage(from, intentResult.message, intentResult.options || [], intentResult.messages || []);
+                }
                 return res.sendStatus(200);
               } catch (err) {
                 console.error('Error executing flow after confirmation:', err);

@@ -49,11 +49,48 @@ function isPubliclyAccessible(baseUrl) {
   return baseUrl && !baseUrl.includes('localhost') && !baseUrl.includes('127.0.0.1');
 }
 
+// Helper function to map budget from slots to string format
+function mapBudgetFromSlots(budgetMin, budgetMax) {
+  const min = budgetMin || 0;
+  const max = budgetMax || Infinity;
+  
+  // Handle "under X lakh" cases where min is 0
+  if (min === 0) {
+    if (max <= 500000) return 'Under ₹5 Lakhs';
+    else if (max <= 1000000) return '₹5-10 Lakhs';
+    else if (max <= 1500000) return '₹10-15 Lakhs';
+    else if (max <= 2000000) return '₹15-20 Lakhs';
+    else return 'Above ₹20 Lakhs';
+  }
+  
+  // Handle range cases
+  if (min >= 500000 && max <= 1000000) return '₹5-10 Lakhs';
+  else if (min >= 1000000 && max <= 1500000) return '₹10-15 Lakhs';
+  else if (min >= 1500000 && max <= 2000000) return '₹15-20 Lakhs';
+  else if (min >= 2000000 || max === Infinity) return 'Above ₹20 Lakhs';
+  
+  return 'Under ₹5 Lakhs'; // fallback
+}
+
 async function handleBrowseUsedCars(session, userMessage) {
   console.log("📩 Entered handleBrowseUsedCars");
   
   // Check for greeting keywords FIRST - before any step processing
   const lowerMsg = (userMessage || '').toLowerCase().trim();
+  // Helper: accept synonyms for pagination
+  const isNextCommand = (msg) => {
+    const m = (msg || '').toLowerCase().trim();
+    return [
+      'browse more cars',
+      'browse more',
+      'see more',
+      'show more',
+      'next',
+      'more',
+      'next cars',
+      'more cars'
+    ].includes(m);
+  };
   if (['hi', 'hello', 'hey', 'hy', 'start', 'begin', 'restart', 'menu', 'main'].includes(lowerMsg)) {
     // Clear selected session fields and show main menu
     session.step = 'main_menu';
@@ -84,10 +121,22 @@ async function handleBrowseUsedCars(session, userMessage) {
     };
   }
   
+  // Extract slots from session.slots if available
+  const slots = session.slots || {};
+  const budget = session.budget || (slots.budgetMax ? mapBudgetFromSlots(slots.budgetMin, slots.budgetMax) : null);
+  const type = session.type || slots.type;
+  const brand = session.brand || slots.brand;
+  
+  // Update session with extracted values for backward compatibility
+  if (!session.budget && budget) session.budget = budget;
+  if (!session.type && type) session.type = type;
+  if (!session.brand && brand) session.brand = brand;
+  
   const step = session.step || 'browse_start';
   console.log("🧠 Current step:", step);
   console.log("📝 User input:", userMessage);
   console.log("🔍 Session object:", JSON.stringify(session, null, 2));
+  console.log("🔍 Extracted slots:", { budget, type, brand });
 
   // Budget options constant
   const BUDGET_OPTIONS = [
@@ -104,24 +153,24 @@ async function handleBrowseUsedCars(session, userMessage) {
       console.log("📝 User message in browse_start:", userMessage);
       
       // If brand/type/budget pre-filled, skip steps accordingly
-      if (!session.budget) {
+      if (!budget) {
         session.step = 'browse_budget';
         return {
           message: "Great! We'll help you find cars. First, what's your budget range?",
           options: BUDGET_OPTIONS
         };
       }
-      if (!session.type) {
+      if (!type) {
         session.step = 'browse_type';
-        const types = await getAvailableTypes(pool, session.budget);
+        const types = await getAvailableTypes(pool, budget);
         return {
-          message: `Noted your budget (${session.budget}). What type of car do you prefer?`,
+          message: `Noted your budget (${budget}). What type of car do you prefer?`,
           options: ['all Type', ...types]
         };
       }
-      if (!session.brand) {
+      if (!brand) {
         session.step = 'browse_brand';
-        const brands = await getAvailableBrands(pool, session.budget, session.type);
+        const brands = await getAvailableBrands(pool, budget, type);
         return {
           message: `Got it. Any preferred brand?`,
           options: ['all Brand', ...brands]
@@ -129,7 +178,7 @@ async function handleBrowseUsedCars(session, userMessage) {
       }
       // If all provided, jump to results
       session.step = 'show_cars';
-      const carsPrefilled = await getCarsByFilter(pool, session.budget, session.type, session.brand);
+      const carsPrefilled = await getCarsByFilter(pool, budget, type, brand);
       session.filteredCars = carsPrefilled;
       session.carIndex = 0;
       if (carsPrefilled.length === 0) {
@@ -319,6 +368,8 @@ async function handleBrowseUsedCars(session, userMessage) {
 
     case 'show_more_cars':
       console.log("🔄 Step matched: show_more_cars");
+      console.log("🔍 Current carIndex:", session.carIndex);
+      console.log("🔍 Filtered cars length:", session.filteredCars ? session.filteredCars.length : 0);
       
       // Handle SELECT button responses with unique id first (format: book_Brand_Model_Variant)
       if (userMessage.startsWith("book_")) {
@@ -329,6 +380,26 @@ async function handleBrowseUsedCars(session, userMessage) {
         const selectedCar = cars.find(car => {
           const carIdFromCar = `book_${car.brand}_${car.model}_${car.variant}`.replace(/\s+/g, '_');
           return carIdFromCar === carId;
+        });
+        
+        if (selectedCar) {
+          session.selectedCar = `${selectedCar.brand} ${selectedCar.model} ${selectedCar.variant}`;
+          session.step = 'car_selected_options';
+          return {
+            message: `Great choice! You've selected ${session.selectedCar}. What would you like to do next?`,
+            options: ["Book Test Drive", "Change My Criteria"]
+          };
+        }
+      }
+
+      // Handle car name selection (when user types car name directly)
+      if (session.filteredCars && session.filteredCars.length > 0) {
+        const cars = session.filteredCars;
+        const selectedCar = cars.find(car => {
+          const carName = `${car.brand} ${car.model} ${car.variant}`;
+          return carName.toLowerCase().includes(userMessage.toLowerCase()) || 
+                 userMessage.toLowerCase().includes(car.brand.toLowerCase()) ||
+                 userMessage.toLowerCase().includes(car.model.toLowerCase());
         });
         
         if (selectedCar) {
@@ -359,18 +430,24 @@ async function handleBrowseUsedCars(session, userMessage) {
         }
       }
       
-      // Handle "Browse More Cars" button
-      if (userMessage === "Browse More Cars") {
+      // Handle "Browse More Cars" button or typed synonyms
+      if (userMessage === "Browse More Cars" || isNextCommand(userMessage)) {
+        console.log("🔍 Browse More Cars clicked!");
+        console.log("🔍 Current carIndex before increment:", session.carIndex);
         session.carIndex += 3;
+        console.log("🔍 New carIndex after increment:", session.carIndex);
         const cars = session.filteredCars || [];
+        console.log("🔍 Total cars available:", cars.length);
         
         if (session.carIndex >= cars.length) {
+          console.log("🔍 No more cars available");
           return {
             message: "No more cars available. Would you like to change your criteria?",
             options: ["Change criteria"]
           };
         }
         
+        console.log("🔍 Showing more cars from index:", session.carIndex);
         return await getCarDisplayChunk(session, pool);
       }
       

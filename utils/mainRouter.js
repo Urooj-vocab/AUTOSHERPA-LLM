@@ -163,6 +163,47 @@ if (session.conversationEnded && (lowerMsg.includes('start') || lowerMsg.include
 
 
 
+  // Keyword-based routing (HIGHEST PRIORITY - overrides current flow)
+  if (lowerMsg.includes('valuation') || message === "💰 Get Car Valuation") {
+    // Clear any existing session data to start fresh
+    session.carIndex = 0;
+    session.filteredCars = [];
+    session.selectedCar = null;
+    session.budget = null;
+    session.type = null;
+    session.brand = null;
+    session.testDriveDate = null;
+    session.testDriveTime = null;
+    session.td_name = null;
+    session.td_phone = null;
+    session.td_license = null;
+    session.td_location_mode = null;
+    session.td_home_address = null;
+    session.td_drop_location = null;
+    
+    // Prefill valuation fields from message
+    try {
+      const slots = await extractValuationSlots(message);
+      if (slots) {
+        if (slots.brand) session.brand = slots.brand;
+        if (slots.model) session.model = slots.model;
+        if (slots.year) session.year = String(slots.year);
+        if (slots.fuel) session.fuel = slots.fuel;
+        if (slots.kms) session.kms = slots.kms;
+        if (slots.owner) session.owner = slots.owner;
+        if (slots.condition) session.condition = slots.condition;
+        if (slots.name) session.name = slots.name;
+        if (slots.phone) session.phone = slots.phone;
+        if (slots.location) session.location = slots.location;
+      }
+    } catch(_) {}
+    session.step = 'valuation_start';
+    session.lastIntent = 'valuation'; // Ensure lastIntent is set correctly
+    console.log("💬 Keyword matched: valuation → Overriding current flow, routing to valuation");
+    console.log("🔍 Debug - Session after valuation override:", JSON.stringify(session, null, 2));
+    return handleCarValuationStep(session, message, pool);
+  }
+
   // Route based on step or keywords
   if (session.step && (
       session.step.startsWith('valuation') || 
@@ -190,29 +231,11 @@ if (session.conversationEnded && (lowerMsg.includes('start') || lowerMsg.include
     console.log("➡️ Routing to: Browse Used Cars (step: " + session.step + ")");
     return handleBrowseUsedCars(session, message, pool);
   }
-
-  // Keyword-based routing fallback
-  if (lowerMsg.includes('valuation') || message === "💰 Get Car Valuation") {
-    // Prefill valuation fields from message
-    try {
-      const slots = await extractValuationSlots(message);
-      if (slots) {
-        if (slots.brand) session.brand = slots.brand;
-        if (slots.model) session.model = slots.model;
-        if (slots.year) session.year = String(slots.year);
-        if (slots.fuel) session.fuel = slots.fuel;
-        if (slots.kms) session.kms = slots.kms;
-        if (slots.owner) session.owner = slots.owner;
-        if (slots.condition) session.condition = slots.condition;
-        if (slots.name) session.name = slots.name;
-        if (slots.phone) session.phone = slots.phone;
-        if (slots.location) session.location = slots.location;
-      }
-    } catch(_) {}
-    session.step = 'valuation_start';
-    console.log("💬 Keyword matched: valuation → Routing with prefilled slots");
-    return handleCarValuationStep(session, message, pool);
-  }
+  
+  // Debug: Check why routing is not working
+  console.log("🔍 Debug - Session step:", session.step);
+  console.log("🔍 Debug - Message:", message);
+  console.log("🔍 Debug - Should route to browse?", session.step && (session.step.startsWith('browse') || session.step === 'show_more_cars' || session.step === 'show_more_cars_after_images' || session.step === 'car_selected_options' || session.step.startsWith('test_drive') || session.step.startsWith('td_') || session.step === 'change_criteria_confirm'));
 
   if (lowerMsg.includes('contact') || message === "📞 Contact Our Team") {
     try {

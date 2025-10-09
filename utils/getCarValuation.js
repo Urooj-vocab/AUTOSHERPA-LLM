@@ -2,14 +2,14 @@ const { validateYear, validateFuelType, validateTransmission, validateCondition,
 const pool = require('../db');
 
 async function getAllBrandsFromDB() {
-  const res = await pool.query(`SELECT DISTINCT brand FROM car_brands_models WHERE brand IS NOT NULL ORDER BY brand`);
+  const res = await pool.query(`SELECT DISTINCT brand FROM cars WHERE brand IS NOT NULL ORDER BY brand`);
   return res.rows.map(r => String(r.brand).trim());
 }
 
 async function getModelsByBrandFromDB(brand) {
   if (!brand) return [];
   const res = await pool.query(
-    `SELECT DISTINCT model FROM car_brands_models WHERE model IS NOT NULL AND brand ILIKE $1 ORDER BY model LIMIT 100`,
+    `SELECT DISTINCT model FROM cars WHERE model IS NOT NULL AND brand ILIKE $1 ORDER BY model LIMIT 100`,
     [`%${brand}%`]
   );
   return res.rows.map(r => String(r.model).trim());
@@ -142,13 +142,16 @@ async function handleCarValuationStep(session, userMessage, pool) {
       return { message: "Great! We'd love to purchase your car. Let me collect your details:\n\n1. Your Name:" };
 
     case 'brand':
+      console.log("🔍 Brand case - userMessage:", userMessage);
       if (userMessage === 'Other brands') {
         session.step = 'other_brand_input';
         return { message: "Please type the brand name of your car." };
       } else {
         session.brand = userMessage;
         session.step = 'model';
+        console.log("🔍 Setting brand to:", userMessage, "and step to: model");
         const models = await getModelsByBrandFromDB(userMessage);
+        console.log("🔍 Found models for", userMessage, ":", models);
         return {
           message: `Perfect! Which ${userMessage} model do you have?`,
           options: [...models, `Other ${userMessage} models`]
